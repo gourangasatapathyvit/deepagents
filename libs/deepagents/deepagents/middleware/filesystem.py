@@ -2131,6 +2131,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         # Store configuration (private - internal implementation details)
         self._custom_system_prompt = system_prompt
         self._custom_tool_descriptions = custom_tool_descriptions or {}
+        # (tool name, description) -> (request tool, its copy with that description); see
+        # `_with_description`.
+        self._described_tools: dict[tuple[str, str], tuple[BaseTool, BaseTool]] = {}
         self._tool_token_limit_before_evict = tool_token_limit_before_evict
         self._human_message_token_limit_before_evict = human_message_token_limit_before_evict
         self._max_execute_timeout = max_execute_timeout
@@ -3068,6 +3071,21 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         """Return the grep description for the current execution visibility."""
         return self._custom_tool_descriptions.get("grep") or (GREP_TOOL_DESCRIPTION if include_execution else _GREP_TOOL_DESCRIPTION_WITHOUT_EXECUTE)
 
+    def _with_description(self, tool: BaseTool, description: str) -> BaseTool:
+        """`tool` with `description`, as the same copy on every model call.
+
+        langchain-core memoizes a tool's tool-call schema per instance, and every model call
+        reads it for each tool (the summarization token count among others), so a new copy per
+        call rebuilt the schema on every call. The copy is kept per tool name and description,
+        and replaced when another tool instance comes with that name.
+        """
+        key = (tool.name, description)
+        kept = self._described_tools.get(key)
+        if kept is None or kept[0] is not tool:
+            kept = (tool, tool.model_copy(update={"description": description}))
+            self._described_tools[key] = kept
+        return kept[1]
+
     def _with_filtered_grep_description(
         self,
         tools: list[BaseTool | dict[str, Any]],
@@ -3091,7 +3109,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
 
             if isinstance(tool, BaseTool):
                 if tool.description in default_descriptions and tool.description != target_description:
-                    rewritten.append(tool.model_copy(update={"description": target_description}))
+                    rewritten.append(self._with_description(tool, target_description))
                     changed = True
                 else:
                     rewritten.append(tool)
@@ -3167,7 +3185,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
 
             if isinstance(tool, BaseTool):
                 if tool.description in default_descriptions and tool.description != target_description:
-                    rewritten.append(tool.model_copy(update={"description": target_description}))
+                    rewritten.append(self._with_description(tool, target_description))
                     changed = True
                 else:
                     rewritten.append(tool)

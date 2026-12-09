@@ -2941,6 +2941,33 @@ class TestFilesystemMiddleware:
         assert "rg '<regex>'" not in grep_tool.description
         assert next(tool for tool in middleware.tools if tool.name == "grep").description != grep_tool.description
 
+    def test_grep_description_copy_is_reused_across_model_calls(self):
+        """Every call sends the same rewritten grep, so its memoized tool-call schema is reused."""
+        middleware = FilesystemMiddleware(backend=StateBackend(), system_prompt="")
+
+        def sent_grep(tools):
+            request = MagicMock()
+            request.tools = tools
+            request.runtime = _runtime()
+            request.override.return_value = request
+            middleware._filter_unsupported_tools_and_apply_prompt(request)
+            tools_override = [c.kwargs["tools"] for c in request.override.call_args_list if "tools" in c.kwargs][-1]
+            return next(tool for tool in tools_override if tool.name == "grep")
+
+        first = sent_grep(middleware.tools)
+        schema = first.tool_call_schema
+
+        assert sent_grep(middleware.tools) is first
+        assert first.tool_call_schema is schema
+
+        # Another grep instance under the same name gets a copy of its own.
+        other_grep = next(tool for tool in middleware.tools if tool.name == "grep").model_copy()
+        other_tools = [other_grep if tool.name == "grep" else tool for tool in middleware.tools]
+        replaced = sent_grep(other_tools)
+        assert replaced is not first
+        assert replaced.description == first.description
+        assert sent_grep(other_tools) is replaced
+
     def test_grep_description_omits_execute_fallback_when_execute_unlisted(self):
         """Default grep docs follow the tools allowlist even if the backend can execute."""
 

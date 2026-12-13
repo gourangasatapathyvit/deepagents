@@ -93,6 +93,17 @@ def _runtime(tool_call_id=""):
     return ToolRuntime(state={}, context=None, tool_call_id=tool_call_id, store=None, stream_writer=lambda _: None, config={})
 
 
+def _sent_grep(middleware, tools):
+    """The `grep` tool a model call through `middleware` is given when the request has `tools`."""
+    request = MagicMock()
+    request.tools = tools
+    request.runtime = _runtime()
+    request.override.return_value = request
+    middleware._filter_unsupported_tools_and_apply_prompt(request)
+    tools_override = [c.kwargs["tools"] for c in request.override.call_args_list if "tools" in c.kwargs][-1]
+    return next(tool for tool in tools_override if tool.name == "grep")
+
+
 class _SandboxBackend(SandboxBackendProtocol, StateBackend):
     """State backend with shell execution enabled for tool-description tests."""
 
@@ -2945,28 +2956,31 @@ class TestFilesystemMiddleware:
         """Every call sends the same rewritten grep, so its memoized tool-call schema is reused."""
         middleware = FilesystemMiddleware(backend=StateBackend(), system_prompt="")
 
-        def sent_grep(tools):
-            request = MagicMock()
-            request.tools = tools
-            request.runtime = _runtime()
-            request.override.return_value = request
-            middleware._filter_unsupported_tools_and_apply_prompt(request)
-            tools_override = [c.kwargs["tools"] for c in request.override.call_args_list if "tools" in c.kwargs][-1]
-            return next(tool for tool in tools_override if tool.name == "grep")
-
-        first = sent_grep(middleware.tools)
+        first = _sent_grep(middleware, middleware.tools)
         schema = first.tool_call_schema
 
-        assert sent_grep(middleware.tools) is first
+        assert _sent_grep(middleware, middleware.tools) is first
         assert first.tool_call_schema is schema
 
         # Another grep instance under the same name gets a copy of its own.
         other_grep = next(tool for tool in middleware.tools if tool.name == "grep").model_copy()
         other_tools = [other_grep if tool.name == "grep" else tool for tool in middleware.tools]
-        replaced = sent_grep(other_tools)
+        replaced = _sent_grep(middleware, other_tools)
         assert replaced is not first
         assert replaced.description == first.description
-        assert sent_grep(other_tools) is replaced
+        assert _sent_grep(middleware, other_tools) is replaced
+
+    def test_permission_bound_copy_keeps_its_own_grep_description_copy(self):
+        """A middleware and its `_with_permissions` copy, called in turn, each keep their own grep copy."""
+        middleware = FilesystemMiddleware(backend=StateBackend(), system_prompt="")
+        bound = middleware._with_permissions([FilesystemPermission(operations=["write"], paths=["/secrets/**"], mode="deny")])
+
+        own = _sent_grep(middleware, middleware.tools)
+        bound_own = _sent_grep(bound, bound.tools)
+
+        assert bound_own is not own
+        assert _sent_grep(middleware, middleware.tools) is own
+        assert _sent_grep(bound, bound.tools) is bound_own
 
     def test_grep_description_omits_execute_fallback_when_execute_unlisted(self):
         """Default grep docs follow the tools allowlist even if the backend can execute."""

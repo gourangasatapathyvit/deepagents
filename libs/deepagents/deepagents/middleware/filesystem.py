@@ -2178,6 +2178,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         configured = copy(self)
         configured._set_permissions(permissions)
         configured.tools = configured._create_tools()
+        # The shallow copy would share the description copies with `self`, whose tools differ,
+        # so each would keep replacing the other's.
+        configured._described_tools = {}
         return configured
 
     def _set_permissions(self, permissions: list[FilesystemPermission] | None) -> None:

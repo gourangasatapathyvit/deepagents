@@ -65,6 +65,7 @@ import asyncio
 import base64
 import contextvars
 import hashlib
+import html
 import inspect
 import logging
 import mimetypes
@@ -360,6 +361,55 @@ def compute_summarization_defaults(model: BaseChatModel) -> SummarizationDefault
             "keep": ("messages", 20),
         },
     }
+
+
+_HISTORY_SECTION_HEADER = "## Summarized at "
+"""Start of each section of an offloaded history file."""
+
+
+def _history_section_marker(messages: list[AnyMessage]) -> str | None:
+    """Line that names a history section by the id of its first message.
+
+    A section is written before the summary reaches the state, so a run that is
+    cancelled or fails after the offload leaves it behind, and the retried
+    summarization starts from the same message. The marker lets the retry replace
+    that section instead of storing its messages again.
+
+    Args:
+        messages: The messages the section holds.
+
+    Returns:
+        The marker line, or `None` when the first message has no id.
+    """
+    first_id = messages[0].id if messages else None
+    if not first_id:
+        return None
+    # Message content is XML-escaped in the section, so it cannot contain this comment.
+    return f"<!-- first message: {html.escape(first_id)} -->"
+
+
+def _with_history_section(existing: str, section: str, marker: str | None) -> str:
+    """Return the history file's content with a new section added.
+
+    A section with the same marker came from an attempt whose summary never
+    reached the state: it and everything written after it are replaced, so each
+    summarized message is stored once however often the summarization is retried.
+
+    Args:
+        existing: The history file's current content.
+        section: The new section, starting with its header and marker lines.
+        marker: The section's marker line, or `None` to append.
+
+    Returns:
+        The content to write.
+    """
+    if marker is not None:
+        start = existing.find(f"\n{marker}\n")
+        if start != -1:
+            header = existing.rfind("\n", 0, start) + 1
+            if existing.startswith(_HISTORY_SECTION_HEADER, header):
+                existing = existing[:header]
+    return existing + section
 
 
 _OFFLOAD_FAILED_PLACEHOLDER = '<image error="failed_to_offload" />'
@@ -1561,7 +1611,9 @@ A condensed summary follows:
         """Persist messages to backend before summarization.
 
         Appends evicted messages to a single markdown file per session. Each
-        summarization event adds a new section with a timestamp header.
+        summarization event adds a new section with a timestamp header and a
+        marker naming its first message; a retry of a summarization whose
+        result never reached the state replaces the section it left.
 
         Previous summary messages are filtered out to avoid redundant storage during
         chained summarization events.
@@ -1586,7 +1638,9 @@ A condensed summary follows:
         filtered_messages = self._filter_summary_messages(messages)
 
         timestamp = datetime.now(UTC).isoformat()
-        new_section = f"## Summarized at {timestamp}\n\n{get_buffer_string(filtered_messages, format='xml')}\n\n"
+        marker = _history_section_marker(filtered_messages)
+        header = f"{_HISTORY_SECTION_HEADER}{timestamp}\n" + (f"{marker}\n" if marker else "")
+        new_section = f"{header}\n{get_buffer_string(filtered_messages, format='xml')}\n\n"
 
         # Read existing content (if any) and append.
         # Note: We use download_files() instead of read() because read() returns
@@ -1606,7 +1660,7 @@ A condensed summary follows:
                     e,
                 )
 
-        combined_content = existing_content + new_section
+        combined_content = _with_history_section(existing_content, new_section, marker)
 
         try:
             result = backend.edit(path, existing_content, combined_content) if existing_content else backend.write(path, combined_content)
@@ -1643,7 +1697,9 @@ A condensed summary follows:
         """Persist messages to backend before summarization (async).
 
         Appends evicted messages to a single markdown file per session. Each
-        summarization event adds a new section with a timestamp header.
+        summarization event adds a new section with a timestamp header and a
+        marker naming its first message; a retry of a summarization whose
+        result never reached the state replaces the section it left.
 
         Previous summary messages are filtered out to avoid redundant storage during
         chained summarization events.
@@ -1668,7 +1724,9 @@ A condensed summary follows:
         filtered_messages = self._filter_summary_messages(messages)
 
         timestamp = datetime.now(UTC).isoformat()
-        new_section = f"## Summarized at {timestamp}\n\n{get_buffer_string(filtered_messages, format='xml')}\n\n"
+        marker = _history_section_marker(filtered_messages)
+        header = f"{_HISTORY_SECTION_HEADER}{timestamp}\n" + (f"{marker}\n" if marker else "")
+        new_section = f"{header}\n{get_buffer_string(filtered_messages, format='xml')}\n\n"
 
         # Read existing content (if any) and append.
         # Note: We use adownload_files() instead of aread() because read() returns
@@ -1688,7 +1746,7 @@ A condensed summary follows:
                     e,
                 )
 
-        combined_content = existing_content + new_section
+        combined_content = _with_history_section(existing_content, new_section, marker)
 
         try:
             result = (

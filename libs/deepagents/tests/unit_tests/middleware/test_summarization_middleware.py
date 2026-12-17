@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain.agents import create_agent
-from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
+from langchain.agents.middleware.types import AgentMiddleware, ExtendedModelResponse, ModelRequest, ModelResponse
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_notification_metadata
 from langgraph.checkpoint.memory import InMemorySaver
@@ -27,6 +27,7 @@ from deepagents.middleware.summarization import (
     SummarizationMiddleware,
     _token_counter_accepts_tools,
     _upload_response_error,
+    _with_history_section,
 )
 from tests.unit_tests.chat_model import GenericFakeChatModel
 
@@ -3795,3 +3796,104 @@ def test_cutoff_message_id_survives_checkpoint_and_removal(tmp_path: Path) -> No
 
     assert messages[event["cutoff_index"]].id != cutoff_message.id
     assert SummarizationMiddleware._apply_event_to_messages(messages, event)[1].id == cutoff_message.id
+
+
+def test_history_section_replaces_one_left_by_an_unsaved_summary() -> None:
+    kept = "## Summarized at 1\n<!-- first message: a -->\n\nolder\n\n"
+    stale = "## Summarized at 2\n<!-- first message: b -->\n\nleft by a failed run\n\n"
+    retried = "## Summarized at 3\n<!-- first message: b -->\n\nretried\n\n"
+    marker = "<!-- first message: b -->"
+
+    assert _with_history_section(kept + stale, retried, marker) == kept + retried
+    assert _with_history_section(kept, retried, marker) == kept + retried
+    # Ids are matched whole, and a section without a marker (older files) is left alone.
+    assert _with_history_section(kept, retried, "<!-- first message: a-b -->") == kept + retried
+    legacy = "## Summarized at 0\n\nHuman: Previous message\n\n"
+    assert _with_history_section(legacy, retried, marker) == legacy + retried
+    assert _with_history_section(kept, retried, None) == kept + retried
+
+
+class _FailOnceAfterSummary(AgentMiddleware):
+    """Once `armed`, fail the first model call that comes with a new summary.
+
+    It stands in for a run that stops (cancelled, or the call errors) after the
+    history was offloaded and before the summary is saved.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = False
+
+    def _check(self, request: ModelRequest) -> None:
+        saved = (request.state.get("_summarization_event") or {}).get("summary_message")
+        first = request.messages[0]
+        new_summary = first.additional_kwargs.get("lc_source") == "summarization" and (saved is None or first.content != saved.content)
+        if new_summary and self.armed:
+            self.armed = False
+            msg = "the run stopped after the summary"
+            raise RuntimeError(msg)
+
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelResponse:
+        self._check(request)
+        return handler(request)
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:  # noqa: ANN401
+        self._check(request)
+        return await handler(request)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_a_retried_summarization_stores_its_messages_once(tmp_path: Path, use_async: bool) -> None:  # noqa: FBT001
+    """A summarization retried after a stopped run stores its messages once.
+
+    The history is offloaded before the summary reaches the state. When the run
+    stops in between, the next run summarizes the same messages again.
+    """
+
+    def replies(prefix: str) -> GenericFakeChatModel:
+        return GenericFakeChatModel(messages=(AIMessage(content=f"{prefix} {i}") for i in itertools.count()))
+
+    middleware = SummarizationMiddleware(
+        model=replies("summary"),
+        backend=FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True),
+        trigger=("messages", 8),
+        keep=("messages", 2),
+    )
+    stop = _FailOnceAfterSummary()
+    agent = create_agent(replies("reply"), middleware=[middleware, stop], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "t"}}
+    turns = itertools.count()
+
+    async def send() -> None:
+        n = next(turns)
+        state = {"messages": [HumanMessage(content=f"user {n}", id=f"u{n}")]}
+        if use_async:
+            await agent.ainvoke(state, config)
+        else:
+            agent.invoke(state, config)
+
+    def saved_event() -> SummarizationEvent | None:
+        return agent.get_state(config).values.get("_summarization_event")
+
+    async def send_until_stopped() -> None:
+        while True:  # the second summary is offloaded, then the run stops
+            await send()
+
+    while saved_event() is None:  # the first summary: the history file is created
+        await send()
+    first = saved_event()
+    stop.armed = True
+    with pytest.raises(RuntimeError, match="stopped after the summary"):
+        await send_until_stopped()
+    assert saved_event() == first
+    await send()  # the retry summarizes the same messages again
+    assert saved_event() != first
+
+    (history,) = (tmp_path / "conversation_history").glob("*.md")
+    content = history.read_text()
+    assert content.count("## Summarized at") == 2
+    asked = [m for m in agent.get_state(config).values["messages"] if isinstance(m, HumanMessage)]
+    offloaded = [m for m in asked if f">{m.content}<" in content]
+    assert offloaded, "nothing was offloaded"
+    assert all(content.count(f">{m.content}<") == 1 for m in offloaded)
